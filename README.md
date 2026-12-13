@@ -90,8 +90,15 @@ flowchart TB
 | `KAFKA_BOOTSTRAP_SERVERS` | `ec2-kafka:9092` | Brokers del clúster Apache Kafka |
 | `KAFKA_CONSUMER_GROUP` | `report-group` | Consumer group del Read Model |
 | `KAFKA_CONSUMER_AUTO_STARTUP` | `true` (en entorno Kafka activo) / `false` (solo lectura DB) | Controla auto-inicio del listener Kafka |
+| `REPORT_KAFKA_CONCURRENCY` | `3` | Hilos consumidores internos en la factory (`>= 1`, por defecto 3 para las 3 particiones de `productions.events`) |
 | `KAFKA_TOPIC_PRODUCTION_EVENTS` / `REPORT_DLT` | `productions.events` / `productions.events.report.DLT` | Tópicos fuente y Dead Letter |
 | `ENTRA_ISSUER_URI` / `ENTRA_AUDIENCE` | `https://login.microsoftonline.com/<TENANT>/v2.0` | Validación JWT Entra ID |
+
+### Concurrencia Kafka vs. réplicas Docker y pool PostgreSQL
+
+* **Concurrencia interna ≠ réplicas Docker:** `REPORT_KAFKA_CONCURRENCY=3` crea 3 hilos consumidores (`KafkaMessageListenerContainer`) dentro de **un único contenedor** de `ms-eventomax-report`, todos pertenecientes al mismo `report-group`. Cada hilo atiende 1 partición de `productions.events` manteniendo el orden por key (`productionId`).
+* **Límite de particiones:** si la suma de hilos consumidores del mismo `report-group` (ya sea por `REPORT_KAFKA_CONCURRENCY > 3` o por levantar varias réplicas Docker en paralelo) supera las 3 particiones del tópico, los consumidores sobrantes quedarán ociosos sin partición asignada.
+* **Impacto en idempotencia y PostgreSQL:** `ProductionEventIngestionService` deduplica por `eventId` dentro de `@Transactional` (`INSERT ... ON CONFLICT DO NOTHING` en `processed_event`). Con `REPORT_KAFKA_CONCURRENCY=3`, hasta 3 hilos pueden usar conexiones simultáneas del pool HikariCP (default 10), dejando margen para consultas HTTP (`/kpis`, `/top-services`) dentro de `mem_limit: 512m`.
 
 ```bash
 # Ejecutar suite completa con Testcontainers PostgreSQL y Kafka

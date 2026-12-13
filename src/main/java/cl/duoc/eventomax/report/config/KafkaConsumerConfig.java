@@ -1,6 +1,7 @@
 package cl.duoc.eventomax.report.config;
 
 import cl.duoc.eventomax.report.exception.NonRetryableEventException;
+import jakarta.annotation.PostConstruct;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.TopicPartition;
@@ -38,6 +39,9 @@ public class KafkaConsumerConfig {
     @Value("${spring.kafka.listener.auto-startup:true}")
     private boolean autoStartup;
 
+    @Value("${spring.kafka.listener.concurrency:3}")
+    private int concurrency = 3;
+
     @Value("${app.kafka.topic.report-dlt:productions.events.report.DLT}")
     private String dltTopic;
 
@@ -58,14 +62,30 @@ public class KafkaConsumerConfig {
         return new DefaultKafkaConsumerFactory<>(props);
     }
 
+    @PostConstruct
+    void validateConfiguration() {
+        validatePositiveConcurrency(concurrency);
+    }
+
+    private static void validatePositiveConcurrency(int value) {
+        if (value < 1) {
+            throw new IllegalArgumentException(
+                    "spring.kafka.listener.concurrency (REPORT_KAFKA_CONCURRENCY) debe ser mayor o igual a 1, recibido: " + value);
+        }
+    }
+
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
             ConsumerFactory<String, String> consumerFactory,
             CommonErrorHandler kafkaErrorHandler) {
+        validatePositiveConcurrency(concurrency);
         ConcurrentKafkaListenerContainerFactory<String, String> factory = new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setCommonErrorHandler(kafkaErrorHandler);
         factory.setAutoStartup(autoStartup);
+        // Concurrencia interna aplicada directamente en la factory manual (Boot no la inyecta automáticamente).
+        // Nota: concurrency > 1 crea hilos consumidores en el mismo contenedor y no equivale a réplicas Docker.
+        factory.setConcurrency(concurrency);
         return factory;
     }
 

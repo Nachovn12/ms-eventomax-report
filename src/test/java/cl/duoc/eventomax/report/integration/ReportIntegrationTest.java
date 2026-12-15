@@ -1,23 +1,27 @@
 package cl.duoc.eventomax.report.integration;
 
+import cl.duoc.eventomax.report.consumer.ProductionEventListener;
 import cl.duoc.eventomax.report.model.ReportProductionFact;
 import cl.duoc.eventomax.report.model.enums.ProductionStatus;
 import cl.duoc.eventomax.report.repository.ProcessedEventRepository;
 import cl.duoc.eventomax.report.repository.ReportProductionFactRepository;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,9 +31,11 @@ import org.springframework.core.env.Environment;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.KafkaContainer;
@@ -40,13 +46,18 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -141,6 +152,9 @@ public class ReportIntegrationTest {
 
     @Autowired
     private KafkaListenerEndpointRegistry kafkaListenerEndpointRegistry;
+
+    @MockitoSpyBean
+    private ProductionEventListener productionEventListener;
 
     @Autowired
     private MockMvc mockMvc;
@@ -560,6 +574,92 @@ public class ReportIntegrationTest {
                 .andExpect(jsonPath("$.metrics.totalStatusChanges").value(baselineFactCount + 4))
                 .andExpect(jsonPath("$.metrics.closedCount").value(baselineCerradoCount + 1))
                 .andExpect(jsonPath("$.metrics.currentStatusDistribution.CERRADO").value(baselineCerradoDistribution + 1));
+    }
+
+    @Test
+    @DisplayName("Debe distribuir las 3 particiones de productions.events entre 3 hilos consumidores distintos")
+    void testConcurrentListenerDistributes3PartitionsAcross3DistinctThreads() throws Exception {
+        try (AdminClient admin = AdminClient.create(Map.of("bootstrap.servers", kafka.getBootstrapServers()))) {
+            TopicDescription topicDescription = admin.describeTopics(List.of("productions.events"))
+                    .allTopicNames().get(10, TimeUnit.SECONDS).get("productions.events");
+            assertThat(topicDescription).isNotNull();
+            assertThat(topicDescription.partitions()).hasSize(3);
+        }
+
+        ConcurrentMessageListenerContainer<?, ?> concurrentContainer = kafkaListenerEndpointRegistry.getListenerContainers()
+                .stream()
+                .filter(ConcurrentMessageListenerContainer.class::isInstance)
+                .map(ConcurrentMessageListenerContainer.class::cast)
+                .findFirst()
+                .orElseThrow();
+
+        assertThat(concurrentContainer.getConcurrency()).isEqualTo(3);
+        assertThat(concurrentContainer.getContainers()).hasSize(3);
+
+        await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(concurrentContainer.getContainers())
+                    .allSatisfy(child -> assertThat(child.getAssignedPartitions()).hasSize(1));
+            Set<Integer> assigned = new HashSet<>();
+            for (var child : concurrentContainer.getContainers()) {
+                for (TopicPartition tp : child.getAssignedPartitions()) {
+                    assigned.add(tp.partition());
+                }
+            }
+            assertThat(assigned).containsExactlyInAnyOrder(0, 1, 2);
+        });
+
+        String batchMarker = "trace-concurrency-" + UUID.randomUUID();
+        Map<Integer, String> partitionToThread = new ConcurrentHashMap<>();
+        List<UUID> eventIds = List.of(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+
+        doAnswer(invocation -> {
+            ConsumerRecord<String, String> record = invocation.getArgument(0);
+            if (record.value() != null && record.value().contains(batchMarker)) {
+                partitionToThread.put(record.partition(), Thread.currentThread().getName());
+            }
+            return invocation.callRealMethod();
+        }).when(productionEventListener).onMessage(any());
+
+        try {
+            Instant occurredAt = Instant.now().minusSeconds(10);
+            for (int partition = 0; partition < 3; partition++) {
+                long productionId = 92000L + partition;
+                String payload = String.format("""
+                        {
+                          "schemaVersion": "1.0",
+                          "eventId": "%s",
+                          "type": "ProductionStatusChanged",
+                          "timestamp": "%s",
+                          "traceId": "%s",
+                          "correlationId": "corr-concurrency-%d",
+                          "actor": "sub-admin-ep2",
+                          "payload": {
+                            "productionId": %d,
+                            "organizerId": "org-concurrency",
+                            "productionName": "Produccion Concurrencia %d",
+                            "previousStatus": "SOLICITADO",
+                            "newStatus": "CONFIRMADO",
+                            "occurredAt": "%s"
+                          }
+                        }
+                        """, eventIds.get(partition), occurredAt, batchMarker, partition, productionId, partition, occurredAt);
+                dltKafkaTemplate.send("productions.events", partition, String.valueOf(productionId), payload)
+                        .get(10, TimeUnit.SECONDS);
+            }
+
+            await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+                for (UUID eventId : eventIds) {
+                    assertThat(processedEventRepository.existsById(eventId)).isTrue();
+                }
+                assertThat(partitionToThread).hasSize(3);
+            });
+
+            assertThat(partitionToThread.keySet()).containsExactlyInAnyOrder(0, 1, 2);
+            assertThat(Set.copyOf(partitionToThread.values())).hasSize(3);
+            log.info("Distribución por partición e hilo verificada: {}", partitionToThread);
+        } finally {
+            Mockito.reset(productionEventListener);
+        }
     }
 
     private static String buildProductionsOutboxStatusChangedJson(

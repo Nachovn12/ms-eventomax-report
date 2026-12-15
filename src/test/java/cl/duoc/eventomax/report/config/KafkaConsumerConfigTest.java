@@ -6,12 +6,17 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.CommonErrorHandler;
+import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.support.ExceptionMatcher;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -20,12 +25,16 @@ import tools.jackson.core.JacksonException;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 @ExtendWith(MockitoExtension.class)
 class KafkaConsumerConfigTest {
 
     @Mock
     private KafkaTemplate<String, String> dltKafkaTemplate;
+
+    @Mock
+    private ConsumerFactory<String, String> consumerFactory;
 
     @Test
     @DisplayName("DefaultErrorHandler clasifica NonRetryableEventException como no reintentable (directo a DLT)")
@@ -80,6 +89,50 @@ class KafkaConsumerConfigTest {
 
         assertThat(template).isNotNull();
         assertThat(template.getProducerFactory()).isSameAs(factory);
+    }
+
+    @Test
+    @DisplayName("kafkaListenerContainerFactory aplica concurrencia por defecto 3 al container manual")
+    void kafkaListenerContainerFactory_appliesDefaultConcurrency() {
+        KafkaConsumerConfig config = new KafkaConsumerConfig();
+        ReflectionTestUtils.setField(config, "autoStartup", false);
+        CommonErrorHandler errorHandler = new DefaultErrorHandler();
+
+        ConcurrentKafkaListenerContainerFactory<String, String> factory =
+                config.kafkaListenerContainerFactory(consumerFactory, errorHandler);
+        ConcurrentMessageListenerContainer<String, String> container =
+                factory.createContainer("productions.events");
+
+        assertThat(container.getConcurrency()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("kafkaListenerContainerFactory aplica valor positivo personalizado de concurrencia")
+    void kafkaListenerContainerFactory_appliesCustomConcurrency() {
+        KafkaConsumerConfig config = new KafkaConsumerConfig();
+        ReflectionTestUtils.setField(config, "autoStartup", false);
+        ReflectionTestUtils.setField(config, "concurrency", 2);
+        CommonErrorHandler errorHandler = new DefaultErrorHandler();
+
+        ConcurrentKafkaListenerContainerFactory<String, String> factory =
+                config.kafkaListenerContainerFactory(consumerFactory, errorHandler);
+        ConcurrentMessageListenerContainer<String, String> container =
+                factory.createContainer("productions.events");
+
+        assertThat(container.getConcurrency()).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1, -5})
+    @DisplayName("kafkaListenerContainerFactory y validateConfiguration rechazan concurrencia no positiva")
+    void kafkaListenerContainerFactory_rejectsNonPositiveConcurrency(int invalidConcurrency) {
+        KafkaConsumerConfig config = new KafkaConsumerConfig();
+        ReflectionTestUtils.setField(config, "concurrency", invalidConcurrency);
+        CommonErrorHandler errorHandler = new DefaultErrorHandler();
+
+        assertThatIllegalArgumentException().isThrownBy(config::validateConfiguration);
+        assertThatIllegalArgumentException().isThrownBy(
+                () -> config.kafkaListenerContainerFactory(consumerFactory, errorHandler));
     }
 }
 

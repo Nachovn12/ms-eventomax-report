@@ -26,6 +26,7 @@ spring:
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
     listener:
       auto-startup: ${KAFKA_CONSUMER_AUTO_STARTUP:${KAFKA_LISTENER_AUTO_STARTUP:true}}
+      concurrency: ${REPORT_KAFKA_CONCURRENCY:3}
 
   security:
     oauth2:
